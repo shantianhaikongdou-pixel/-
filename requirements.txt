@@ -1,4 +1,4 @@
-discord.py
-pynacl
-requests
-yt-dlp
+discord.py>=2.7,<3
+pynacl>=1.6,<2
+requests>=2.32,<3
+yt-dlp>=2026.6,<2027
