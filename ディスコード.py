@@ -8,6 +8,7 @@ import time
 import yt_dlp
 import asyncio
 from datetime import datetime
+from urllib.parse import urlparse
 
 # --- ⚙️ ボットの基本設定 ---
 intents = discord.Intents.default()
@@ -16,6 +17,26 @@ bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 
 log_settings = {}
 intro_settings = {}
+
+ALLOWED_MUSIC_DOMAINS = {
+    "youtube.com", "www.youtube.com", "m.youtube.com",
+    "youtu.be", "music.youtube.com",
+    "soundcloud.com", "www.soundcloud.com",
+}
+
+ICAO_PATTERN = re.compile(r'^[A-Z]{4}$')
+
+REQUEST_TIMEOUT = 10
+
+def is_valid_icao(code: str) -> bool:
+    return bool(ICAO_PATTERN.match(code.upper()))
+
+def is_allowed_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme in ("http", "https") and parsed.hostname in ALLOWED_MUSIC_DOMAINS
+    except Exception:
+        return False
 
 @bot.event
 async def on_ready():
@@ -26,6 +47,8 @@ async def on_ready():
 async def misu(ctx, url: str):
     if not ctx.author.voice:
         return await ctx.send("❌ まずはボイスチャンネルに入ってね！")
+    if not is_allowed_url(url):
+        return await ctx.send("❌ YouTube または SoundCloud の URL のみ対応しています。")
     channel = ctx.author.voice.channel
     if ctx.voice_client is None: await channel.connect(reconnect=True, timeout=20)
     elif ctx.voice_client.channel != channel: await ctx.voice_client.move_to(channel)
@@ -42,7 +65,8 @@ async def misu(ctx, url: str):
                     options='-vn')
                 ctx.voice_client.play(source)
                 await ctx.send(f"🎶 **再生中:** {title}")
-        except Exception as e: await ctx.send(f"⚠️ エラー: {e}")
+        except Exception:
+            await ctx.send("⚠️ 再生中にエラーが発生しました。URLを確認してください。")
 
 @bot.command()
 async def skip(ctx):
@@ -59,13 +83,24 @@ async def stop(ctx):
 # --- 📡 航空情報系 ---
 @bot.command()
 async def metar(ctx, code: str):
-    res = requests.get(f"https://tgftp.nws.noaa.gov/data/observations/metar/stations/{code.upper()}.TXT")
+    if not is_valid_icao(code):
+        return await ctx.send("❌ 無効なICAOコードです（例: RJTT）")
+    res = requests.get(
+        f"https://tgftp.nws.noaa.gov/data/observations/metar/stations/{code.upper()}.TXT",
+        timeout=REQUEST_TIMEOUT,
+    )
     if res.status_code == 200: await ctx.send(f"✈️ **{code.upper()} METAR:**\n```{res.text}```")
     else: await ctx.send("❌ 取得失敗")
 
 @bot.command()
 async def plan(ctx):
-    res = requests.get(f"https://www.simbrief.com/api/xml.fetcher.php?userid=906331&json=1")
+    simbrief_userid = os.getenv("SIMBRIEF_USERID")
+    if not simbrief_userid:
+        return await ctx.send("❌ SimBrief のユーザーIDが設定されていません。")
+    res = requests.get(
+        f"https://www.simbrief.com/api/xml.fetcher.php?userid={simbrief_userid}&json=1",
+        timeout=REQUEST_TIMEOUT,
+    )
     if res.status_code == 200:
         data = res.json()
         tk = data.get('takeoff', {})
@@ -73,7 +108,9 @@ async def plan(ctx):
 
 @bot.command()
 async def vatsim(ctx, icao: str):
-    res = requests.get("https://data.vatsim.net/v3/vatsim-data.json")
+    if not is_valid_icao(icao):
+        return await ctx.send("❌ 無効なICAOコードです（例: RJTT）")
+    res = requests.get("https://data.vatsim.net/v3/vatsim-data.json", timeout=REQUEST_TIMEOUT)
     if res.status_code == 200:
         pilots = [p for p in res.json().get("pilots", []) if (p.get("flight_plan") or {}).get("departure") == icao.upper() or (p.get("flight_plan") or {}).get("arrival") == icao.upper()]
         msg = f"📡 **VATSIM {icao.upper()}**\n" + ("\n".join([f"• `{p['callsign']}` {p['altitude']}ft" for p in pilots[:5]]) if pilots else "なし")
@@ -81,15 +118,24 @@ async def vatsim(ctx, icao: str):
 
 @bot.command()
 async def flights(ctx, icao: str):
+    if not is_valid_icao(icao):
+        return await ctx.send("❌ 無効なICAOコードです（例: RJTT）")
     icao = icao.upper(); now = int(time.time())
     try:
-        arr = requests.get(f"https://opensky-network.org/api/flights/arrival?airport={icao}&begin={now-3600}&end={now+3600}").json()
-        dep = requests.get(f"https://opensky-network.org/api/flights/departure?airport={icao}&begin={now-3600}&end={now+3600}").json()
+        arr = requests.get(
+            f"https://opensky-network.org/api/flights/arrival?airport={icao}&begin={now-3600}&end={now+3600}",
+            timeout=REQUEST_TIMEOUT,
+        ).json()
+        dep = requests.get(
+            f"https://opensky-network.org/api/flights/departure?airport={icao}&begin={now-3600}&end={now+3600}",
+            timeout=REQUEST_TIMEOUT,
+        ).json()
         embed = discord.Embed(title=f"✈️ {icao} Board", color=0x1d2731)
         embed.add_field(name="Arrivals", value="\n".join([f"🛬 `{f['callsign'].strip()}`" for f in arr[:5]]) if arr else "なし", inline=True)
         embed.add_field(name="Departures", value="\n".join([f"🛫 `{f['callsign'].strip()}`" for f in dep[:5]]) if dep else "なし", inline=True)
         await ctx.send(embed=embed)
-    except: await ctx.send("❌ エラー")
+    except Exception:
+        await ctx.send("❌ フライト情報の取得に失敗しました。")
 
 # --- 📐 計算・変換系 ---
 @bot.command()
@@ -104,7 +150,8 @@ async def xwind(ctx, rwy: str, w_dir: int, w_spd: int):
         r_dir = int(re.search(r'\d+', rwy).group()) * 10
         xw = abs(w_spd * math.sin(math.radians(abs(r_dir - w_dir))))
         await ctx.send(f"🌬️ **RWY{rwy} 横風:** `{xw:.1f} KT` だよ。")
-    except: await ctx.send("❌ エラー")
+    except Exception:
+        await ctx.send("❌ 計算エラー。入力を確認してください。")
 
 @bot.command()
 async def unit(ctx, val: float, mode: str):
@@ -157,7 +204,7 @@ async def on_message(message):
             async for old in message.channel.history(limit=10):
                 if old.author == bot.user and "**📝 自己紹介テンプレ **" in old.content:
                     try: await old.delete()
-                    except: pass
+                    except discord.DiscordException: pass
             await send_intro_template(message.channel)
     await bot.process_commands(message)
 
@@ -207,11 +254,11 @@ async def help(ctx):
     await ctx.send(embed=e)
 
 @bot.command()
+@commands.has_permissions(administrator=True)
 async def reboot(ctx):
     await ctx.send("🔄 終了。"); await bot.close()
 
 if __name__ == "__main__":
-    # Renderなどの環境変数からトークンを読み込む
     token = os.getenv("DISCORD_BOT_TOKEN")
     if token:
         bot.run(token)
